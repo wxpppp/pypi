@@ -1,0 +1,168 @@
+name: build uv-build wheel
+on:
+  schedule:
+    - cron: 0 17 * * *
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/uv-build.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/uv-build.yaml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build
+        required: false
+        default: latest
+permissions:
+  contents: read
+env:
+  PACKAGE: uv-build
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '10'
+  CARGO_TERM_COLOR: always
+  RUSTUP_MAX_RETRIES: '10'
+jobs:
+  check:
+    name: Check if wheel exists
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check if wheel exists
+        id: check
+        uses: Loongson-Cloud-Community/check-wheel@main
+        with:
+          package: ${{ env.PACKAGE }}
+          version: ${{ inputs.version || 'latest' }}
+
+  build:
+    name: Build uv-build for ${{ matrix.platform.target }}
+    needs: [check]
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - target: loongarch64-unknown-linux-gnu
+            manylinux: '2_36'
+            rustflags: ''
+            test_image: ghcr.io/loong64/manylinux_2_38_loongarch64:latest
+          - target: loongarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
+            rustflags: -C target-feature=+crt-static
+            test_image: ghcr.io/loong64/musllinux_1_2_loongarch64:latest
+    steps:
+      - name: Download upstream source
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: astral-sh/uv
+          ref: ${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - name: Apply LoongArch FIEMAP patch
+        run: |
+          if [ -f crates/uv-fs/src/space.rs ]; then
+            git apply <<'PATCH'
+          --- a/crates/uv-fs/src/space.rs
+          +++ b/crates/uv-fs/src/space.rs
+          @@ -13,10 +13,30 @@
+               target_os = "linux",
+               not(any(target_arch = "sparc", target_arch = "sparc64"))
+           ))]
+          -use linux_raw_sys::ioctl::{
+          +use self::fiemap::{
+               FIEMAP_EXTENT_DATA_INLINE, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_LAST,
+               FIEMAP_EXTENT_NOT_ALIGNED, FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_UNKNOWN, FS_IOC_FIEMAP,
+           };
+          +#[cfg(all(
+          +    target_os = "linux",
+          +    not(any(target_arch = "sparc", target_arch = "sparc64", target_arch = "loongarch64"))
+          +))]
+          +use linux_raw_sys::ioctl as fiemap;
+          +
+          +// linux-raw-sys 0.12.1 omits these architecture-independent Linux UAPI flags on LoongArch.
+          +#[cfg(all(target_os = "linux", target_arch = "loongarch64"))]
+          +mod fiemap {
+          +    pub use linux_raw_sys::ioctl::FS_IOC_FIEMAP;
+          +
+          +    pub const FIEMAP_EXTENT_LAST: u32 = 0x00000001;
+          +    pub const FIEMAP_EXTENT_UNKNOWN: u32 = 0x00000002;
+          +    pub const FIEMAP_EXTENT_DELALLOC: u32 = 0x00000004;
+          +    pub const FIEMAP_EXTENT_ENCODED: u32 = 0x00000008;
+          +    pub const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x00000100;
+          +    pub const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x00000200;
+          +    pub const FIEMAP_EXTENT_SHARED: u32 = 0x00002000;
+          +}
+          +
+           #[cfg(any(
+               all(
+                   target_os = "linux",
+          PATCH
+          fi
+      - uses: actions/setup-python@v7.1.0
+        with:
+          cache: ''
+          python-version: '3.11'
+      - name: Build wheels uv-build
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          sccache: false
+          maturin-version: v1.16.0
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          docker-options: -e CARGO -e RUSTFLAGS
+          args: --profile minimal-size --locked --out crates/uv-build/dist -m crates/uv-build/Cargo.toml
+          before-script-linux: |
+            rust_host=$(rustc -vV | sed -n 's/^host: //p')
+            bundled_lld_dir="$(rustc --print sysroot)/lib/rustlib/$rust_host/bin/gcc-ld"
+            test -x "$bundled_lld_dir/ld.lld"
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-B$bundled_lld_dir -C link-arg=-fuse-ld=lld"
+            scripts/install-cargo-extensions.sh
+        env:
+          CARGO: ${{ github.workspace }}/scripts/cargo.sh
+          RUSTFLAGS: ${{ matrix.platform.rustflags }}
+      - name: Test wheel uv-build
+        uses: astral-sh/github-actions/release-smoke-test@76d2758fc5c4394ada46510f46605deb7cec477e
+        with:
+          image: ${{ matrix.platform.test_image }}
+          platform: linux/loong64
+          artifacts: crates/uv-build/dist
+          run: |
+            /opt/python/cp311-cp311/bin/python -m venv .venv
+            .venv/bin/python -m pip install --upgrade pip
+            .venv/bin/pip install uv-build --no-index --find-links /dist --force-reinstall
+            .venv/bin/uv-build --help
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: uv-build-${{ matrix.platform.target }}
+          path: crates/uv-build/dist/uv_build-*.whl
+          if-no-files-found: error
+
+  upload:
+    needs: [check, build]
+    runs-on: loongarch64-abi2.0
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    steps:
+      - name: Clean workspace
+        run: safe-rm -rf * .*
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: uv-build-*
+          merge-multiple: true
+          path: dist
+      - name: Upload wheels
+        env:
+          TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
+          TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}
+        run: |
+          ls dist/uv_build-*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/uv_build-*.whl

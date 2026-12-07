@@ -1,85 +1,119 @@
 name: build pygit2 wheel
 
 on:
-  schedule:
-    - cron: '0 17 * * *'
+  # schedule:
+    # - cron: '0 17 * * *'
   workflow_dispatch:
     inputs:
       version:
         required: false
         default: 'latest'
+
 env:
-  PACKAGE_NAME: pygit2
+  PACKAGE: pygit2
+
 jobs:
-  build:
-    name: Build pygit2 ${{ matrix.platform }} wheel on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [loongarch64-abi2.0]
-        platform: ["manylinux", "musllinux"]
+  check:
+    name: Check if wheel exists
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - name: Check if exists
+        id: check
         run: |
-          pkg=${{ env.PACKAGE_NAME }}
+          pkg=${{ env.PACKAGE }}
 
-          if [[ "${{ github.event_name }}" == "schedule" ]]; then
-            version="latest"
-          else
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             version="${{ github.event.inputs.version }}"
+          else
+            version="latest"
           fi
 
-          platform="${{ matrix.platform }}"
           url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
           upstream_url="https://pypi.org/pypi/${pkg}/json"
 
           if [[ "${version}" == "latest" ]]; then
-            version="$(curl -s ${upstream_url} | jq -r '.info.version')"
+            version="$(curl -sSL "${upstream_url}" | jq -r '.info.version')"
           fi
 
-          if curl -Ls ${url} | grep -q ${pkg}-${version}-.*${platform}.*loongarch64; then
-            echo "SKIP=true" >> $GITHUB_ENV
-            echo "${platform} wheels already exists."
+          if curl -Ls "${url}" | grep -q "${pkg}-${version}-.*loongarch64"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "${pkg} wheels already exist."
           else
-            echo "SKIP=false" >> $GITHUB_ENV
-            echo "${platform} wheels not found, continue building"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "${pkg} wheels not found, continue building."
           fi
 
-          echo "VERSION=v${version}" >> $GITHUB_ENV
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Clean workspace
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          safe-rm -rf * .*
-
+  build:
+    name: Build pygit2 ${{ matrix.platform }} wheel
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [manylinux, musllinux]
+    steps:
       - name: Download source
-        if: ${{ env.SKIP != 'true' }}
-        uses:  actions/checkout@v4
+        uses: Loongson-Cloud-Community/pypi@main
         with:
-          repository: libgit2/pygit2 
-          ref: ${{ env.VERSION }}
+          name: ${{ env.PACKAGE }}
+          version: ${{ needs.check.outputs.version }}
 
-      - name: Build wheel
-        if: ${{ env.SKIP != 'true' }}
+      - name: Apply compatibility patches
         run: |
+          sed -i 's@apk add wget@apk add wget@g' build.sh
+          sed -i 's@yum install wget@yum install perl-core wget@g' build.sh
           sed -i 's/perl-IPC-Cmd/perl-IPC-Cmd perl/g' build.sh
-          pip3 install -i ${{ env.PIP_INDEX_URL }} cibuildwheel==3.0.0
-          cibuildwheel
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Build wheels
+        uses: loong64/cibuildwheel@v4.3.5
         env:
-          HTTPS_PROXY: ${{ secrets.PROXY_URL }}
-          PIP_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
+          PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+          PIP_EXTRA_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
           CIBW_ARCHS: "loongarch64"
           CIBW_BUILD: "*-${{ matrix.platform }}_loongarch64"
           CIBW_ENVIRONMENT_PASS_LINUX: >
             PIP_INDEX_URL
+            PIP_EXTRA_INDEX_URL
             HTTPS_PROXY
+          CIBW_TEST_SKIP: "*"
+          HTTPS_PROXY: ${{ secrets.PROXY_URL }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ matrix.platform }}-${{ github.sha }}
+          path: wheelhouse/*.whl
+
+  upload:
+    name: Upload pygit2 wheels
+    needs: [check, build]
+    if: needs.check.outputs.build == 'true'
+    runs-on: loongarch64-abi2.0
+    steps:
+      - name: Clean workspace
+        run: safe-rm -rf * .*
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-${{ github.sha }}
+          merge-multiple: true
+          path: dist
 
       - name: Upload wheels
-        if: ${{ env.SKIP != 'true' }}
         run: |
-          ls wheelhouse/*-${{ matrix.platform }}_*.whl || exit 1
-          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi wheelhouse/*-${{ matrix.platform }}_*.whl
+          ls dist/*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/*.whl
         env:
           TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
           TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}

@@ -1,102 +1,205 @@
 name: build cryptography wheel
-
 on:
   schedule:
-    - cron: '0 17 * * *'
+    - cron: 0 17 * * *
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/cryptography.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/cryptography.yaml
   workflow_dispatch:
     inputs:
       version:
+        description: Version to build
         required: false
-        default: 'latest'
-
+        default: latest
+permissions:
+  contents: read
+env:
+  PACKAGE: cryptography
+  BUILD_REQUIREMENTS_PATH: .github/requirements/build-requirements.txt
+  UV_VERSION_FILE: ci-constraints-requirements.txt
 jobs:
+  check:
+    name: Check if wheels exist
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+
+    steps:
+      - name: Check if wheel exists
+        id: check
+        uses: Loongson-Cloud-Community/check-wheel@main
+        with:
+          package: ${{ env.PACKAGE }}
+          version: ${{ inputs.version || 'latest' }}
+  sdist:
+    name: Build source distribution
+    needs: [check]
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
+    steps:
+      - name: Download upstream source
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: pyca/cryptography
+          ref: ${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          version-file: ${{ env.UV_VERSION_FILE }}
+          python-version: '3.14'
+          enable-cache: false
+      - name: Make sdist
+        run: uv build --build-constraint="$BUILD_REQUIREMENTS_PATH" --require-hashes --sdist
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: cryptography-sdist
+          path: dist/cryptography*.tar.gz
+          if-no-files-found: error
+
   build:
-    name: Build cryptography ${{ matrix.platform }} wheel on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Build ${{ matrix.PYTHON.VERSION }} ${{ matrix.PYTHON.ABI_VERSION }} for ${{ matrix.MANYLINUX.NAME }}
+    needs: [check, sdist]
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: docker exec --interactive cryptography-build bash --noprofile --norc -e -o pipefail {0}
+    env:
+      RUSTUP_HOME: /root/.rustup
+      OPENSSL_DIR: /opt/pyca/cryptography/openssl
+      OPENSSL_STATIC: '1'
+      CARGO_BUILD_JOBS: '2'
+      RUSTFLAGS: -C link-arg=-B/tmp/rust-linker -C link-arg=-fuse-ld=lld
+      PIP_INDEX_URL: https://lpypi.loongnix.cn/loongson/pypi/+simple
+      PIP_EXTRA_INDEX_URL: https://pypi.org/simple
+      UV_INDEX_URL: https://pypi.org/simple
+      UV_EXTRA_INDEX_URL: https://lpypi.loongnix.cn/loongson/pypi/+simple
     strategy:
       fail-fast: false
       matrix:
-        os: [loongarch64-abi2.0]
-        platform: ["manylinux", "musllinux"]
         PYTHON:
-          - { VERSION: "cp311", ABI_VERSION: 'py37' }
-          - { VERSION: "cp311", ABI_VERSION: 'py39' }
+          - { VERSION: cp311-cp311, ABI_VERSION: abi3-py39 }
+          - { VERSION: cp311-cp311, ABI_VERSION: abi3-py311 }
+          - { VERSION: cp314-cp314t, ABI_VERSION: '' }
+          - { VERSION: cp315-cp315t, ABI_VERSION: abi3t-py315 }
+        MANYLINUX:
+          - NAME: manylinux_2_38_loongarch64
+            CONTAINER: ghcr.io/loong64/cryptography-manylinux_2_38:loongarch64
+          - NAME: musllinux_1_2_loongarch64
+            CONTAINER: ghcr.io/loong64/cryptography-musllinux_1_2:loongarch64
     steps:
-      - name: Check if exists
+      - name: Download upstream build requirements
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: pyca/cryptography
+          ref: ${{ needs.check.outputs.version }}
+          persist-credentials: false
+          sparse-checkout: |
+            ${{ env.BUILD_REQUIREMENTS_PATH }}
+            .github/actions/wheel-smoketest/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: cryptography-sdist
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4.4.0
+      - name: Start LoongArch container
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.MANYLINUX.CONTAINER }}
         run: |
-          pkg=cryptography
+          docker run --detach --name cryptography-build --platform linux/loong64 \
+            --entrypoint manylinux-entrypoint \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            --volume "$RUNNER_TEMP:$RUNNER_TEMP" --workdir "$GITHUB_WORKSPACE" \
+            --env BUILD_REQUIREMENTS_PATH --env RUSTUP_HOME \
+            --env OPENSSL_DIR --env OPENSSL_STATIC --env CARGO_BUILD_JOBS --env RUSTFLAGS \
+            --env PIP_INDEX_URL --env PIP_EXTRA_INDEX_URL --env UV_INDEX_URL --env UV_EXTRA_INDEX_URL \
+            "$IMAGE" sleep infinity
+          sed -i 's|shell: bash|shell: docker exec --interactive --env PYTHON_PATH --env BUILD_REQUIREMENTS_PATH cryptography-build bash --noprofile --norc -e -o pipefail {0}|' .github/actions/wheel-smoketest/action.yml
+          sed -i 's|run: .venv-pip-test/bin/pip install --require-hashes|run: \|\n        .venv-pip-test/bin/python -m pip install --upgrade pip\n        .venv-pip-test/bin/pip install --require-hashes|' .github/actions/wheel-smoketest/action.yml
+      - name: Use Rust's bundled lld
+        run: |
+          rust_host=$(rustc -vV | sed -n 's/^host: //p')
+          rust_lld="$(rustc --print sysroot)/lib/rustlib/$rust_host/bin/rust-lld"
+          test -x "$rust_lld"
+          mkdir -p /tmp/rust-linker
+          ln -sf "$rust_lld" /tmp/rust-linker/ld.lld
+          /tmp/rust-linker/ld.lld --version
+      - name: Include lpypi wheel hashes in build requirements
+        run: |
+          sed -e '/^[[:space:]]*--hash=sha256:/d' -e 's/[[:space:]]*\\$//' "$BUILD_REQUIREMENTS_PATH" > /tmp/cryptography-build-pins.txt
+          uv pip compile --universal --python-version 3.9 --generate-hashes --refresh /tmp/cryptography-build-pins.txt -o "$BUILD_REQUIREMENTS_PATH.tmp"
+          mv "$BUILD_REQUIREMENTS_PATH.tmp" "$BUILD_REQUIREMENTS_PATH"
+      - run: mkdir tmpwheelhouse
+      - name: Build the wheel
+        run: |
+          PY_LIMITED_API=""
+          if [ -n "${{ matrix.PYTHON.ABI_VERSION }}" ]; then
+              PY_LIMITED_API="--config-settings=build-args=--features=pyo3/${{ matrix.PYTHON.ABI_VERSION }}"
+          fi
 
-          if [[ "${{ github.event_name }}" == "schedule" ]]; then
-            version="latest"
+          OPENSSL_DIR="/opt/pyca/cryptography/openssl" \
+              OPENSSL_STATIC=1 \
+              manylinux-entrypoint uv build --python=/opt/python/${{ matrix.PYTHON.VERSION }}/bin/python --wheel --require-hashes --build-constraint=$BUILD_REQUIREMENTS_PATH $PY_LIMITED_API --config-settings=build-args=--sbom-include=/opt/pyca/cryptography/openssl/sbom.json cryptography*.tar.gz -o tmpwheelhouse/
+      - run: auditwheel repair --plat ${{ matrix.MANYLINUX.NAME }} tmpwheelhouse/cryptography*.whl -w wheelhouse/
+      - run: unzip wheelhouse/*.whl -d execstack.check
+      - run: |
+          results=$(readelf -lW execstack.check/cryptography/hazmat/bindings/*.so)
+          count=$(echo "$results" | grep -c 'GNU_STACK.*[R ][W ]E' || true)
+          if [ "$count" -ne 0 ]; then
+            exit 1
           else
-            version="${{ github.event.inputs.version }}"
+            exit 0
           fi
+      - name: Smoketest
+        uses: ./.github/actions/wheel-smoketest
+        with:
+          python-path: /opt/python/${{ matrix.PYTHON.VERSION }}/bin/python
+          build-requirements-path: ${{ env.BUILD_REQUIREMENTS_PATH }}
+          test-pip: true
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: cryptography-wheel-${{ matrix.MANYLINUX.NAME }}-${{ matrix.PYTHON.VERSION }}-${{ matrix.PYTHON.ABI_VERSION }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+      - name: Stop LoongArch container
+        if: always()
+        shell: bash
+        run: docker rm --force cryptography-build
 
-          platform="${{ matrix.platform }}"
-          abi_version="${{ matrix.PYTHON.ABI_VERSION }}"
-          url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
-          upstream_url="https://pypi.org/pypi/${pkg}/json"
-
-          if [[ "${abi_version}" == "py37" ]]; then
-            abi_version=cp37
-          else
-            abi_version=cp39
-          fi
-
-          if [[ "${version}" == "latest" ]]; then
-            version="$(curl -s ${upstream_url} | jq -r '.info.version')"
-          fi
-
-
-          if curl -s ${url} | grep -q ${pkg}-${version}-${abi_version}.*${platform}.*loongarch64; then
-            echo "SKIP=true" >> $GITHUB_ENV
-            echo "${platform} wheels already exists."
-          else
-            echo "SKIP=false" >> $GITHUB_ENV
-            echo "${platform} wheels not found, continue building"
-          fi
-
-          echo "VERSION=${version}" >> $GITHUB_ENV
-
+  upload:
+    needs:
+      - check
+      - build
+    runs-on: loongarch64-abi2.0
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    steps:
       - name: Clean workspace
-        if: ${{ env.SKIP != 'true' }}
         run: |
           safe-rm -rf * .*
-
-      - name: Download source
-        if: ${{ env.SKIP != 'true' }}
-        uses: Loongson-Cloud-Community/pypi@main
+      - name: Download wheels
+        uses: actions/download-artifact@v4
         with:
-          name: cryptography
-          version: ${{ env.VERSION }}
-
-      - name: Build wheel
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          pip3 install -i https://lpypi.loongnix.cn/loongson/pypi/+simple cibuildwheel==2.22.0
-          cibuildwheel
-        env:
-          PIP_EXTRA_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
-          PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
-          CIBW_ARCHS: "loongarch64"
-          CIBW_BUILD: "${{ matrix.PYTHON.VERSION }}-*"
-          CIBW_BUILD_FRONTEND: "build[uv]"
-          CIBW_CONFIG_SETTINGS: "build-args=--features=pyo3/abi3-${{ matrix.PYTHON.ABI_VERSION }}"
-          CIBW_ENVIRONMENT_LINUX: >
-            OPENSSL_DIR="/opt/pyca/cryptography/openssl"
-            OPENSSL_STATIC=1
-            RUSTUP_HOME="/root/.rustup"
-          CIBW_ENVIRONMENT_PASS_LINUX: >
-            PIP_INDEX_URL
-            PIP_EXTRA_INDEX_URL
-          CIBW_MANYLINUX_LOONGARCH64_IMAGE: "ghcr.io/loong64/cryptography-manylinux_2_38:loongarch64"
-          CIBW_MUSLLINUX_LOONGARCH64_IMAGE: "ghcr.io/loong64/cryptography-musllinux_1_2:loongarch64"
-
+          pattern: cryptography-wheel-*
+          merge-multiple: true
+          path: dist
       - name: Upload wheels
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          ls wheelhouse/*-${{ matrix.platform }}_*.whl || exit 1
-          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi wheelhouse/*-${{ matrix.platform }}_*.whl
         env:
-          TWINE_USERNAME: ${{ secrets.INDEX_NAME  }}
+          TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
           TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}
+        run: |
+          ls dist/*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/*.whl

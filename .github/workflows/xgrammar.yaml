@@ -1,0 +1,148 @@
+name: build xgrammar wheel
+
+on:
+  schedule:
+    - cron: '0 17 * * *'
+  pull_request:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/xgrammar.yaml"
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/xgrammar.yaml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'PyPI version to build'
+        required: false
+        default: 'latest'
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE: xgrammar
+  # 0.1.16 requires C++20, while xgrammar 0.2.9 builds its core as C++17.
+  TVM_FFI_VERSION: '0.1.15.post2'
+
+jobs:
+  check:
+    name: Check if wheel exists
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check if exists
+        id: check
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version || 'latest' }}
+        run: |
+          pkg="${PACKAGE}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            version="${INPUT_VERSION}"
+          else
+            version="latest"
+          fi
+
+          url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
+          upstream_url="https://pypi.org/pypi/${pkg}/json"
+
+          if [[ "${version}" == latest ]]; then
+            version="$(curl -fsSL --retry 3 "$upstream_url" | jq -er '.info.version')"
+          fi
+
+          echo "Resolved version: ${version#v}"
+          index_file="${RUNNER_TEMP}/${pkg}-index.html"
+          http_status="$(curl -sSL --retry 3 --connect-timeout 15 --max-time 90 \
+            -o "$index_file" --write-out '%{http_code}' "$url")"
+          echo "Index HTTP status: ${http_status}"
+          case "$http_status" in
+            200) ;;
+            404) : > "$index_file" ;;
+            *)
+              echo "::error::Index request returned HTTP ${http_status}: ${url}"
+              exit 1
+              ;;
+          esac
+
+          # Consume the complete response before matching; grep -q can close a curl pipe early.
+          if grep -F "${pkg}-${version#v}-" "$index_file" |
+              grep -E 'manylinux.*loongarch64[.]whl' > /dev/null; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "${pkg} wheel already exists."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "${pkg} wheel not found, continue building."
+          fi
+          echo "version=${version#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build xgrammar wheels on ${{ matrix.os }}
+    needs: [check]
+    if: needs.check.outputs.build == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include :
+          - {os: ubuntu-24.04, arch: loongarch64, build: 'cp*-manylinux*'}
+    steps:
+      - name: Download PyPI source
+        uses: Loongson-Cloud-Community/pypi@main
+        with:
+          name: ${{ env.PACKAGE }}
+          version: ${{ needs.check.outputs.version }}
+
+      - name: Constrain the TVM-FFI build dependency
+        run: |
+          printf 'apache-tvm-ffi==%s\n' "$TVM_FFI_VERSION" > .xgrammar-build-constraints.txt
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Build wheel
+        uses: loong64/cibuildwheel@v4.1.1
+        env:
+          CIBW_ARCHS_LINUX: ${{ matrix.arch }}
+          CIBW_BUILD: ${{ matrix.build }}
+          CIBW_ENVIRONMENT_LINUX: >-
+            PIP_INDEX_URL=https://lpypi.loongnix.cn/loongson/pypi/+simple
+            PIP_EXTRA_INDEX_URL=https://pypi.org/simple
+            UV_INDEX_URL=https://lpypi.loongnix.cn/loongson/pypi/+simple
+            UV_EXTRA_INDEX_URL=https://pypi.org/simple
+            UV_CONSTRAINT=/project/.xgrammar-build-constraints.txt
+            UV_BUILD_CONSTRAINT=/project/.xgrammar-build-constraints.txt
+          CIBW_TEST_SKIP: '*'
+          CIBW_BUILD_VERBOSITY: 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cibw-wheels-${{ matrix.os }}-${{ matrix.arch }}-${{ strategy.job-index }}
+          path: ./wheelhouse/*.whl
+          if-no-files-found: error
+
+  upload:
+    needs: [check, build]
+    runs-on: loongarch64-abi2.0
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    steps:
+      - name: Clean workspace
+        run: safe-rm -rf * .*
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cibw-*
+          merge-multiple: true
+          path: dist
+
+      - name: Upload wheels
+        run: |
+          ls dist/*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/*.whl
+        env:
+          TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
+          TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}

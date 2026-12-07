@@ -1,8 +1,16 @@
 name: build maturin wheel
 
 on:
-  schedule:
-    - cron: '0 17 * * *'
+  # schedule:
+    # - cron: '0 17 * * *'
+  # pull_request:
+    # branches: ["main"]
+    # paths:
+      # - ".github/workflows/maturin.yaml"
+  # push:
+    # branches: ["main"]
+    # paths:
+      # - ".github/workflows/maturin.yaml"
   workflow_dispatch:
     inputs:
       version:
@@ -11,9 +19,9 @@ on:
 env:
   PACKAGE_NAME: maturin
 jobs:
-  check-wheel-exists:
+  check:
     name: Check if exists
-    runs-on: loongarch64-abi2.0
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
       build: ${{ steps.check.outputs.build }}
@@ -23,10 +31,10 @@ jobs:
         run: |
           pkg=${{ env.PACKAGE_NAME }}
 
-          if [[ "${{ github.event_name }}" == "schedule" ]]; then
-            version="latest"
-          else
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             version="${{ github.event.inputs.version }}"
+          else
+            version="latest"
           fi
 
           url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
@@ -46,76 +54,78 @@ jobs:
 
           echo "version=v${version}" >> $GITHUB_OUTPUT
 
-  download:
-    name: Download source
-    needs: check-wheel-exists
-    env:
-      version: ${{ needs.check-wheel-exists.outputs.version }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [loongarch64-abi2.0]
-    if: ${{ needs.check-wheel-exists.outputs.build == 'true' }}
-    steps:
-      - name: Clean workspace
-        run: safe-rm -rf * .*
-
-      - name: Download source
-        uses: actions/checkout@v4
-        with:
-          repository: PyO3/maturin 
-          ref: ${{ env.version }}
-
-      - name: Patch source
-        run: |
-          curl -sL https://github.com/loong64/maturin/raw/refs/heads/main/patch-loong64.patch | patch -p1
-        
   build:
-    name: Build maturin ${{ matrix.platform }} wheel on ${{ matrix.os }}
-    needs: [check-wheel-exists, download]
-    if: ${{ needs.check-wheel-exists.outputs.build == 'true' }}
-    runs-on: ${{ matrix.os }}
+    name: Build ${{ matrix.platform.target }}
+    needs: [check]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: loongarch64-abi2.0
-            image: "lcr.loongnix.cn/pypa/musllinux_1_2_loongarch64"
-            target: "loongarch64-unknown-linux-musl"
-            platform: "manylinux_2_36 musllinux_1_2"
+        platform:
+          - target: "loongarch64-unknown-linux-musl"
+            image: "rust-musl-cross:loongarch64-musl"
+            compatibility: "manylinux_2_36 musllinux_1_2"
+            rustflags: "-C target-feature=+crt-static"
     container:
-      image: ${{ matrix.image }}
+      image: docker://ghcr.io/rust-cross/${{ matrix.platform.image }}
       env:
         RUSTUP_HOME: /root/.rustup
         CARGO_HOME: /root/.cargo
         CARGO_PROFILE_RELEASE_LTO: "${{ matrix.platform.lto || 'fat' }}"
-        HTTPS_PROXY: ${{ secrets.PROXY_URL }}
     steps:
-      - name: Setup rust-toolchain
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: PyO3/maturin
+          ref: ${{ needs.check.outputs.version }} 
+      - run: rustup target add --toolchain stable ${{ matrix.platform.target }}
+        if: ${{ !contains(fromJson('["s390x-unknown-linux-gnu"]'), matrix.platform.target) }}
+      - uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # stable
+        if: contains(fromJson('["s390x-unknown-linux-gnu"]'), matrix.platform.target)
+        with:
+          toolchain: stable
+          targets: ${{ matrix.platform.target }}
+      - name: Install uv
+        uses: astral-sh/setup-uv@eac588ad8def6316056a12d4907a9d4d84ff7a3b # v7
+        with:
+          # No need to take cache size for maturin in the release pipeline
+          enable-cache: "false"
+      - name: Install patchelf
         run: |
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
-          echo "/root/.cargo/bin" >> $GITHUB_PATH
-
-      - name: download maturin binary
-        run: pipx install maturin --pip-args="--only-binary=:all:" --force
-        env:
-          PIP_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
-
+          pip install patchelf
       - name: Build wheel
-        run: |
-          apk add bzip2-static
-          maturin build --release -b bin -o dist --target ${{ matrix.target }} --compatibility ${{ matrix.platform }} --features password-storage
         env:
-          PIP_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
-          CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
+          # Make psm compile, see https://github.com/rust-lang/stacker/issues/79
+          RUSTFLAGS: ${{ matrix.platform.rustflags || '' }}
+        run: |
+          uvx maturin build --release -b bin -o dist \
+            --target ${{ matrix.platform.target }} \
+            ${{ !contains(fromJson('["loongarch64-unknown-linux-musl", "riscv64gc-unknown-linux-musl"]'), matrix.platform.target) && '--compatibility pypi' || '' }} \
+            --compatibility ${{ matrix.platform.compatibility }} \
+            --features password-storage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}_${{ needs.check.outputs.version }}_${{ github.sha }}
+          path: ./dist/*.whl
+
+  upload:
+    needs: [check, build]
+    runs-on: loongarch64-abi2.0
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+
+    steps:
+      - name: Clean workspace
+        run: safe-rm -rf * .*
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}_${{ needs.check.outputs.version }}_${{ github.sha }}
+          path: dist
 
       - name: Upload wheel
         run: |
-           ls dist/${{ env.PACKAGE_NAME }}*.whl || exit 1
-           pipx install twine
-           twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/${{ env.PACKAGE_NAME }}*.whl
+           ls dist/*.whl || exit 1
+           pip install twine==6.0.1
+           twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/*.whl
         env:
-          PIP_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
           TWINE_USERNAME: ${{ secrets.INDEX_NAME  }}
           TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}

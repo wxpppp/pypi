@@ -1,0 +1,117 @@
+name: build pywebrtc-audio wheel
+on:
+  schedule:
+    - cron: 0 17 * * *
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/pywebrtc-audio.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/pywebrtc-audio.yaml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build
+        required: false
+        default: latest
+permissions:
+  contents: read
+env:
+  PACKAGE: pywebrtc-audio
+jobs:
+  check:
+    name: Check if wheels exist
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+
+    steps:
+      - name: Check if wheel exists
+        id: check
+        uses: Loongson-Cloud-Community/check-wheel@main
+        with:
+          package: ${{ env.PACKAGE }}
+          version: ${{ inputs.version || 'latest' }}
+  build:
+    name: Build pywebrtc-audio ${{ matrix.platform }} wheels on Ubuntu
+    needs:
+      - check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: manylinux
+            skip: "*-musllinux*"
+          - platform: musllinux
+            skip: "*-manylinux*"
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Download PyPI source
+        uses: Loongson-Cloud-Community/pypi@main
+        with:
+          name: ${{ env.PACKAGE }}
+          version: ${{ needs.check.outputs.version }}
+      - name: Apply LoongArch64 patch
+        env:
+          PATCH_URL: https://github.com/strands-labs/pywebrtc-audio/commit/fc354aba2adcbe09c12d373be3cb72df8f8587da.patch
+        run: |
+          patch_file="$RUNNER_TEMP/pywebrtc-audio-loongarch64.patch"
+          curl --fail --show-error --location --retry 3 --connect-timeout 15 --max-time 120 "$PATCH_URL" -o "$patch_file"
+          if patch --batch --forward --dry-run -p1 < "$patch_file"; then
+            patch --batch --forward -p1 < "$patch_file"
+          elif patch --batch --reverse --dry-run -p1 < "$patch_file"; then
+            echo "LoongArch64 patch is already included in the source."
+          else
+            echo "::error::LoongArch64 patch does not apply to this source version."
+            exit 1
+          fi
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Build wheel
+        uses: loong64/cibuildwheel@v4.3.5
+        env:
+          CIBW_ARCHS_LINUX: loongarch64
+          CIBW_SKIP: ${{ matrix.skip }}
+          PIP_INDEX_URL: https://lpypi.loongnix.cn/loongson/pypi/+simple
+          PIP_EXTRA_INDEX_URL: https://pypi.org/simple
+          UV_INDEX_URL: https://lpypi.loongnix.cn/loongson/pypi/+simple
+          UV_EXTRA_INDEX_URL: https://pypi.org/simple
+          CIBW_ENVIRONMENT_PASS_LINUX: PIP_INDEX_URL PIP_EXTRA_INDEX_URL UV_INDEX_URL UV_EXTRA_INDEX_URL
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cibw-${{ matrix.platform }}-${{ strategy.job-index }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+  upload:
+    needs:
+      - check
+      - build
+    runs-on: loongarch64-abi2.0
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    steps:
+      - name: Clean workspace
+        run: |
+          safe-rm -rf * .*
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cibw-*
+          merge-multiple: true
+          path: dist
+      - name: Upload wheels
+        env:
+          TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
+          TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}
+        run: |
+          ls dist/*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/*.whl

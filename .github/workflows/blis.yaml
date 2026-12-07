@@ -1,0 +1,115 @@
+name: build blis wheel
+
+on:
+  # schedule:
+    # - cron: '0 17 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        required: false
+        default: 'latest'
+
+env:
+  PACKAGE: blis
+
+jobs:
+  check:
+    name: Check if wheel exists
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check if exists
+        id: check
+        run: |
+          pkg=${{ env.PACKAGE }}
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            version="${{ github.event.inputs.version }}"
+          else
+            version="latest"
+          fi
+
+          url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
+          upstream_url="https://pypi.org/pypi/${pkg}/json"
+
+          if [[ "${version}" == "latest" ]]; then
+            version="$(curl -s "${upstream_url}" | jq -r '.info.version')"
+          fi
+
+          if curl -Ls "${url}" | grep -q "${pkg}-${version}-.*loongarch64"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "${pkg} wheels already exist."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "${pkg} wheels not found, continue building."
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build blis ${{ matrix.platform }} wheel
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [manylinux, musllinux]
+    steps:
+      - name: Download source
+        uses: Loongson-Cloud-Community/pypi@main
+        with:
+          name: ${{ env.PACKAGE }}
+          version: ${{ needs.check.outputs.version }}
+
+      - name: Apply compatibility patch
+        run: |
+          sed -i 's@free-threaded-support = @# free-threaded-support = @g' pyproject.toml
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Build wheel
+        uses: loong64/cibuildwheel@v4.3.5
+        env:
+          PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+          PIP_EXTRA_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
+          CIBW_ARCHS: "loongarch64"
+          CIBW_BUILD: "*-${{ matrix.platform }}_loongarch64"
+          CIBW_TEST_SKIP: "*"
+          CIBW_ENVIRONMENT_PASS_LINUX: >
+            PIP_INDEX_URL
+            PIP_EXTRA_INDEX_URL
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ matrix.platform }}-${{ github.sha }}
+          path: wheelhouse/*.whl
+
+  upload:
+    name: Upload blis wheels
+    needs: [check, build]
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    runs-on: loongarch64-abi2.0
+    steps:
+      - name: Clean workspace
+        run: safe-rm -rf * .*
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-${{ github.sha }}
+          merge-multiple: true
+          path: dist
+
+      - name: Upload wheels
+        run: |
+          ls dist/*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/*.whl
+        env:
+          TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
+          TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}

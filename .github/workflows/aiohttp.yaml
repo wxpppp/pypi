@@ -1,84 +1,104 @@
 name: build aiohttp wheel
-
 on:
   schedule:
-    - cron: '0 17 * * *'
+    - cron: 0 17 * * *
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/aiohttp.yaml
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/aiohttp.yaml
   workflow_dispatch:
     inputs:
       version:
+        description: Version to build
         required: false
-        default: 'latest'
+        default: latest
+permissions:
+  contents: read
 env:
   PACKAGE: aiohttp
 jobs:
+  check:
+    name: Check if wheels exist
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+
+    steps:
+      - name: Check if wheel exists
+        id: check
+        uses: Loongson-Cloud-Community/check-wheel@main
+        with:
+          package: ${{ env.PACKAGE }}
+          version: ${{ inputs.version || 'latest' }}
   build:
-    name: Build aiohttp ${{ matrix.platform }} wheel on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Build aiohttp ${{ matrix.build }} wheels on Ubuntu
+    needs:
+      - check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        os: [loongarch64-abi2.0]
-        platform: ["manylinux", "musllinux"]
+        include:
+          - platform: manylinux
+            build: cp*-manylinux*
+          - platform: musllinux
+            build: cp*-musllinux*
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
-      - name: Check if exists
-        run: |
-          pkg=${{ env.PACKAGE }}
-
-          if [[ "${{ github.event_name }}" == "schedule" ]]; then
-            version="latest"
-          else
-            version="${{ github.event.inputs.version }}"
-          fi
-
-          platform="${{ matrix.platform }}"
-          url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
-          upstream_url="https://pypi.org/pypi/${pkg}/json"
-
-          if [[ "${version}" == "latest" ]]; then
-            version="$(curl -s ${upstream_url} | jq -r '.info.version')"
-          fi
-
-          if curl -Ls ${url} | grep -q ${pkg}-${version}-.*${platform}.*loongarch64; then
-            echo "SKIP=true" >> $GITHUB_ENV
-            echo "${platform} wheels already exists."
-          else
-            echo "SKIP=false" >> $GITHUB_ENV
-            echo "${platform} wheels not found, continue building"
-          fi
-
-          echo "VERSION=${version}" >> $GITHUB_ENV
-
-      - name: Clean workspace
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          safe-rm -rf * .*
-
-      - name: Download source
-        if: ${{ env.SKIP != 'true' }}
+      - name: Download PyPI source
         uses: Loongson-Cloud-Community/pypi@main
         with:
           name: ${{ env.PACKAGE }}
-          version: ${{ env.VERSION }}
-
+          version: ${{ needs.check.outputs.version }}
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4
       - name: Build wheel
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          pip3 install -i ${{ env.PIP_EXTRA_INDEX_URL }} cibuildwheel==2.22.0
-          cibuildwheel
+        uses: loong64/cibuildwheel@v4.3.5
         env:
-          PIP_EXTRA_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
-          PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
-          CIBW_ARCHS: "loongarch64"
-          CIBW_BUILD: "*-${{ matrix.platform }}_loongarch64"
-          CIBW_ENVIRONMENT_PASS_LINUX: >
-            PIP_INDEX_URL
-            PIP_EXTRA_INDEX_URL
-
-      - name: Upload wheels
-        if: ${{ env.SKIP != 'true' }}
+          CIBW_ARCHS_LINUX: loongarch64
+          CIBW_BUILD: ${{ matrix.build }}
+          PIP_INDEX_URL: https://lpypi.loongnix.cn/loongson/pypi/+simple
+          PIP_EXTRA_INDEX_URL: https://pypi.org/simple
+          UV_INDEX_URL: https://lpypi.loongnix.cn/loongson/pypi/+simple
+          UV_EXTRA_INDEX_URL: https://pypi.org/simple
+          CIBW_ENVIRONMENT_PASS_LINUX: PIP_INDEX_URL PIP_EXTRA_INDEX_URL UV_INDEX_URL UV_EXTRA_INDEX_URL
+          CIBW_BUILD_FRONTEND: build
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cibw-${{ matrix.platform }}-${{ strategy.job-index }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+  upload:
+    needs:
+      - check
+      - build
+    runs-on: loongarch64-abi2.0
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    steps:
+      - name: Clean workspace
         run: |
-          ls wheelhouse/*-${{ matrix.platform }}_*.whl || exit 1
-          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi wheelhouse/*-${{ matrix.platform }}_*.whl
+          safe-rm -rf * .*
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cibw-*
+          merge-multiple: true
+          path: dist
+      - name: Upload wheels
         env:
           TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
           TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}
+        run: |
+          ls dist/*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/*.whl
