@@ -1,95 +1,130 @@
 name: build ormsgpack wheel
-
 on:
   schedule:
     - cron: '0 17 * * *'
   pull_request:
-    branches: ["main"]
+    branches: [main]
     paths:
-      - ".github/workflows/ormsgpack.yaml"
+      - .github/workflows/ormsgpack.yaml
   push:
-    branches: ["main"]
+    branches: [main]
     paths:
-      - ".github/workflows/ormsgpack.yaml"
+      - .github/workflows/ormsgpack.yaml
   workflow_dispatch:
     inputs:
       version:
+        description: PyPI version to build
         required: false
-        default: 'latest'
+        default: latest
+permissions:
+  contents: read
 env:
   PACKAGE: ormsgpack
-
 jobs:
+  check:
+    name: Check if wheels exist
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - name: Check if wheel exists
+        id: check
+        uses: Loongson-Cloud-Community/check-wheel@main
+        with:
+          package: ${{ env.PACKAGE }}
+          version: ${{ inputs.version || 'latest' }}
   build:
-    name: Build ormsgpack ${{ matrix.platform }} wheel on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    if: github.repository_owner == 'Loongson-Cloud-Community'
+    name: Build ormsgpack ${{ matrix.python.version }} ${{ matrix.platform.name }} wheel
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        os: [loongarch64-abi2.0]
-        platform: ["manylinux", "musllinux"]
+        python:
+          - {version: '3.11', tag: cp311-cp311}
+          - {version: '3.12', tag: cp312-cp312}
+          - {version: '3.13', tag: cp313-cp313}
+          - {version: '3.14', tag: cp314-cp314}
+          - {version: '3.14t', tag: cp314-cp314t}
+          - {version: '3.15', tag: cp315-cp315}
+          - {version: '3.15t', tag: cp315-cp315t}
+        platform:
+          - name: manylinux
+            target: loongarch64-unknown-linux-gnu
+            manylinux: '2_36'
+            test_image: ghcr.io/loong64/manylinux_2_38_loongarch64:latest
+          - name: musllinux
+            target: loongarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
+            test_image: ghcr.io/loong64/musllinux_1_2_loongarch64:latest
     steps:
-      - name: Check if exists
-        run: |
-          pkg=${{ env.PACKAGE }}
-
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            version="${{ github.event.inputs.version }}"
-          else
-            version="latest"
-          fi
-
-          platform="${{ matrix.platform }}"
-          url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
-          upstream_url="https://pypi.org/pypi/${pkg}/json"
-
-          if [[ "${version}" == "latest" ]]; then
-            version="$(curl -s ${upstream_url} | jq -r '.info.version')"
-          fi
-
-          if curl -s ${url} | grep -q ${pkg}-${version}-.*${platform}.*loongarch64; then
-            echo "SKIP=true" >> $GITHUB_ENV
-            echo "${platform} wheels already exists."
-          else
-            echo "SKIP=false" >> $GITHUB_ENV
-            echo "${platform} wheels not found, continue building"
-          fi
-
-          echo "VERSION=${version}" >> $GITHUB_ENV
-
-      - name: Clean workspace
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          safe-rm -rf * .*
-
-      - name: Download source
-        if: ${{ env.SKIP != 'true' }}
-        uses: Loongson-Cloud-Community/pypi@main
+      - name: Checkout upstream release
+        uses: actions/checkout@v7.0.1
         with:
-          name: ormsgpack
-          version: ${{ env.VERSION }}
-
+          repository: ormsgpack/ormsgpack
+          ref: ${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python.version }}
       - name: Build wheel
-        if: ${{ env.SKIP != 'true' }}
+        uses: PyO3/maturin-action@v1.51.0
+        with:
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          args: --release -i python${{ matrix.python.version }}
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4.4.0
+      - name: Install and test the built wheel
         run: |
-          pip3 install -i https://lpypi.loongnix.cn/loongson/pypi/+simple --no-cache --force-reinstall cibuildwheel==2.22.0
-          cibuildwheel
-        env:
-          HTTPS_PROXY: ${{ secrets.PROXY_URL }}
-          PIP_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
-          CIBW_ARCHS: "loongarch64"
-          CIBW_BUILD: "*-${{ matrix.platform }}_loongarch64"
-          CIBW_TEST_SKIP: "*"
-          CIBW_ENVIRONMENT_PASS_LINUX: |
-            PIP_INDEX_URL
-            HTTPS_PROXY
-
+          docker run --rm --platform linux/loong64 \
+            --volume "$GITHUB_WORKSPACE:/work" --workdir /work \
+            --env PYTHON_PATH="/opt/python/${{ matrix.python.tag }}/bin/python" \
+            --env PIP_INDEX_URL=https://lpypi.loongnix.cn/loongson/pypi/+simple \
+            --env PIP_EXTRA_INDEX_URL=https://pypi.org/simple \
+            --env UV_INDEX_URL=https://pypi.org/simple \
+            --env UV_EXTRA_INDEX_URL=https://lpypi.loongnix.cn/loongson/pypi/+simple \
+            "${{ matrix.platform.test_image }}" \
+            bash -e -o pipefail -c '
+              "$PYTHON_PATH" -m venv /tmp/ormsgpack-test
+              /tmp/ormsgpack-test/bin/python -m pip install --upgrade pip
+              /tmp/ormsgpack-test/bin/python -m pip install --only-binary=:all: uv
+              export PATH="/tmp/ormsgpack-test/bin:$PATH"
+              export VIRTUAL_ENV=/tmp/ormsgpack-test
+              uv pip install --group dev --group dev-extra
+              uv pip install ormsgpack --no-index -f target/wheels
+              python -m pytest
+            '
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ormsgpack-${{ matrix.platform.name }}-${{ matrix.python.tag }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+  upload:
+    needs: [check, build]
+    if: >-
+      needs.check.outputs.build == 'true' &&
+      github.event_name != 'pull_request' &&
+      github.repository == 'Loongson-Cloud-Community/pypi'
+    runs-on: loongarch64-abi2.0
+    steps:
+      - name: Clean workspace
+        run: safe-rm -rf * .*
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ormsgpack-*
+          merge-multiple: true
+          path: dist
       - name: Upload wheels
-        if: ${{ github.event_name != 'pull_request' && env.SKIP != 'true' }}
-        run: |
-          ls wheelhouse/*-${{ matrix.platform }}_*.whl || exit 1
-          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi wheelhouse/*-${{ matrix.platform }}_*.whl
         env:
-          TWINE_USERNAME: ${{ secrets.INDEX_NAME  }}
+          TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
           TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}
+        run: |
+          ls dist/ormsgpack-*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/ormsgpack-*.whl

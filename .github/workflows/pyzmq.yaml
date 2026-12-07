@@ -1,95 +1,94 @@
 name: build pyzmq wheel
-
 on:
   schedule:
     - cron: '0 17 * * *'
   pull_request:
-    branches: ["main"]
+    branches: [main]
     paths:
-      - ".github/workflows/pyzmq.yaml"
+      - .github/workflows/pyzmq.yaml
   push:
-    branches: ["main"]
+    branches: [main]
     paths:
-      - ".github/workflows/pyzmq.yaml"
+      - .github/workflows/pyzmq.yaml
   workflow_dispatch:
     inputs:
       version:
+        description: PyPI version to build
         required: false
-        default: 'latest'
+        default: latest
+permissions:
+  contents: read
 env:
   PACKAGE: pyzmq
-
 jobs:
+  check:
+    name: Check if wheels exist
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - name: Check if wheel exists
+        id: check
+        uses: Loongson-Cloud-Community/check-wheel@main
+        with:
+          package: ${{ env.PACKAGE }}
+          version: ${{ inputs.version || 'latest' }}
   build:
-    name: Build pyzmq ${{ matrix.platform }} wheel on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    if: github.repository_owner == 'Loongson-Cloud-Community'
+    name: Build pyzmq ${{ matrix.platform }} wheels
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        os: [loongarch64-abi2.0]
-        platform: ["manylinux", "musllinux"]
+        platform: [manylinux, musllinux]
     steps:
-      - name: Check if exists
-        run: |
-          pkg=${{ env.PACKAGE }}
-
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            version="${{ github.event.inputs.version }}"
-          else
-            version="latest"
-          fi
-
-          platform="${{ matrix.platform }}"
-          url="https://lpypi.loongnix.cn/loongson/pypi/+simple/${pkg}/"
-          upstream_url="https://pypi.org/pypi/${pkg}/json"
-
-          if [[ "${version}" == "latest" ]]; then
-            version="$(curl -s ${upstream_url} | jq -r '.info.version')"
-          fi
-
-          if curl -s ${url} | grep -q ${pkg}-${version}-.*${platform}.*loongarch64; then
-            echo "SKIP=true" >> $GITHUB_ENV
-            echo "${platform} wheels already exists."
-          else
-            echo "SKIP=false" >> $GITHUB_ENV
-            echo "${platform} wheels not found, continue building"
-          fi
-
-          echo "VERSION=${version}" >> $GITHUB_ENV
-
-      - name: Clean workspace
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          safe-rm -rf * .*
-
-      - name: Download source
-        if: ${{ env.SKIP != 'true' }}
+      - name: Download PyPI source
         uses: Loongson-Cloud-Community/pypi@main
         with:
-          name: pyzmq
-          version: ${{ env.VERSION }}
-
-      - name: Build wheel
-        if: ${{ env.SKIP != 'true' }}
-        run: |
-          pip3 install -i https://lpypi.loongnix.cn/loongson/pypi/+simple --no-cache --force-reinstall cibuildwheel==2.22.0
-          cibuildwheel
+          name: ${{ env.PACKAGE }}
+          version: ${{ needs.check.outputs.version }}
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4.4.0
+      - name: Build and test wheels
+        uses: loong64/cibuildwheel@v4.3.5
         env:
-          HTTPS_PROXY: ${{ secrets.PROXY_URL }}
-          PIP_INDEX_URL: "https://lpypi.loongnix.cn/loongson/pypi/+simple"
-          CIBW_ARCHS: "loongarch64"
-          CIBW_BUILD: "*-${{ matrix.platform }}_loongarch64"
-          CIBW_TEST_SKIP: "*"
-          CIBW_ENVIRONMENT_PASS_LINUX: |
-            PIP_INDEX_URL
-            HTTPS_PROXY
-
+          CIBW_ARCHS_LINUX: loongarch64
+          CIBW_BUILD: cp*-${{ matrix.platform }}*
+          CIBW_ENABLE: cpython-prerelease
+          CIBW_MANYLINUX_LOONGARCH64_IMAGE: ghcr.io/loong64/manylinux_2_38_loongarch64:latest
+          CIBW_MUSLLINUX_LOONGARCH64_IMAGE: ghcr.io/loong64/musllinux_1_2_loongarch64:latest
+          PIP_INDEX_URL: https://lpypi.loongnix.cn/loongson/pypi/+simple
+          PIP_EXTRA_INDEX_URL: https://pypi.org/simple
+          CIBW_ENVIRONMENT_PASS_LINUX: PIP_INDEX_URL PIP_EXTRA_INDEX_URL
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: pyzmq-${{ matrix.platform }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+  upload:
+    needs: [check, build]
+    if: >-
+      needs.check.outputs.build == 'true' &&
+      github.event_name != 'pull_request' &&
+      github.repository == 'Loongson-Cloud-Community/pypi'
+    runs-on: loongarch64-abi2.0
+    steps:
+      - name: Clean workspace
+        run: safe-rm -rf * .*
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pyzmq-*
+          merge-multiple: true
+          path: dist
       - name: Upload wheels
-        if: ${{ github.event_name != 'pull_request' && env.SKIP != 'true' }}
-        run: |
-          ls wheelhouse/*-${{ matrix.platform }}_*.whl || exit 1
-          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi wheelhouse/*-${{ matrix.platform }}_*.whl
         env:
-          TWINE_USERNAME: ${{ secrets.INDEX_NAME  }}
+          TWINE_USERNAME: ${{ secrets.INDEX_NAME }}
           TWINE_PASSWORD: ${{ secrets.INDEX_TOKEN }}
+        run: |
+          ls dist/pyzmq-*.whl || exit 1
+          pip install twine==6.0.1
+          twine upload --repository-url https://lpypi.loongnix.cn/loongson/pypi dist/pyzmq-*.whl
