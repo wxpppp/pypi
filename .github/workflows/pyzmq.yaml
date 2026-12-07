@@ -7,7 +7,7 @@ on:
     paths:
       - .github/workflows/pyzmq.yaml
   push:
-    branches: [main]
+    branches: [main, pr10-ormsgpack-pyzmq]
     paths:
       - .github/workflows/pyzmq.yaml
   workflow_dispatch:
